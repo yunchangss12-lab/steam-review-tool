@@ -15,10 +15,12 @@ import webbrowser
 
 from steam_review_tool.classifier import (
     NewsItem,
+    PositiveReview,
     ReviewItem,
     classify_all,
     summarize,
     generate_replies,
+    select_and_generate_positive,
 )
 from steam_review_tool.config import (
     app_dir,
@@ -30,7 +32,7 @@ from steam_review_tool.config import (
     save_steam_api_key,
 )
 from steam_review_tool.llm_client import LLMClassifier
-from steam_review_tool.reporter import write_report
+from steam_review_tool.reporter import write_report, write_positive_report
 from steam_review_tool.reply_cases_loader import (
     ReplyCaseSource,
     cases_to_text,
@@ -214,6 +216,106 @@ def _generate_reply_task(
         msg_q.put(("done_reply", {
             "count": reply_count,
             "results": results,
+        }))
+    except Exception as e:  # noqa: BLE001
+        msg_q.put(("error", f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}"))
+
+
+# ---------- 好评提取 & 回复生成任务（后台线程） ----------
+
+def _fetch_positive_task(
+    appid: int,
+    lang: str,
+    date_start: int | None,
+    date_end: int | None,
+    pick_count: int,
+    llm_config: dict,
+    range_label: str,
+    lang_label: str,
+    steam_api_key: str,
+    case_source: ReplyCaseSource | None,
+    msg_q: queue.Queue,
+) -> None:
+    """抓取好评 → 大模型筛选「有内容且实际好评」→ 抽选 N 条生成回复。
+
+    独立于差评流程，由「提取好评」按钮触发。
+    """
+    try:
+        client = SteamClient(api_key=steam_api_key or get_api_key())
+
+        msg_q.put(("log", f"[1/3] 抓取好评（时间范围：{range_label}）..."))
+        raw_positive = client.get_reviews(
+            appid,
+            language=lang,
+            review_type="positive",
+            num_per_page=100,
+            max_pages=200,
+            date_start=date_start,
+            date_end=date_end,
+        )
+        positive_reviews = [
+            ReviewItem(
+                appid=appid,
+                author=r.get("author", {}).get("steamid", "匿名"),
+                author_name=r.get("author", {}).get("personaname", ""),
+                review_text=r.get("review", ""),
+                created_at=int(r.get("timestamp_created", 0)),
+                voted_up=bool(r.get("voted_up", False)),
+                recommendationid=r.get("recommendationid", ""),
+            )
+            for r in raw_positive
+        ]
+        msg_q.put(("log", f"      共获取 {len(positive_reviews)} 条好评"))
+
+        if not positive_reviews:
+            msg_q.put(("done_positive", {
+                "title": f"AppID {appid}",
+                "positive_results": [],
+                "pick_count": pick_count,
+                "range_label": range_label,
+                "lang_label": lang_label,
+                "appid": appid,
+            }))
+            return
+
+        # 初始化大模型
+        llm = None
+        if llm_config.get("enabled") and llm_config.get("api_key"):
+            llm = LLMClassifier(
+                api_key=llm_config["api_key"],
+                base_url=llm_config.get("base_url") or "https://api.deepseek.com",
+                model=llm_config.get("model") or "deepseek-chat",
+            )
+        if llm is None or not llm.available:
+            msg_q.put(("error", "未启用大模型或缺少 API Key，无法筛选好评并生成回复。"))
+            return
+
+        # 组装案例文本
+        cases_text = ""
+        if case_source is not None and not case_source.is_empty:
+            if case_source.is_structured:
+                cases_text = cases_to_text(case_source.cases)
+            else:
+                cases_text = case_source.raw_text
+            msg_q.put(("log", f"      使用自定义回复案例库：{case_source.source_name}"))
+        else:
+            msg_q.put(("log", "      使用内置默认回复案例库"))
+
+        msg_q.put(("log", f"[2/3] 大模型筛选「有内容且实际好评」并抽选 {pick_count} 条..."))
+        positive_results = select_and_generate_positive(
+            positive_reviews, llm,
+            pick_count=pick_count,
+            cases_text=cases_text,
+        )
+
+        msg_q.put(("log", f"[3/3] 已抽选 {len(positive_results)} 条好评并生成回复"))
+        msg_q.put(("done_positive", {
+            "title": f"AppID {appid}",
+            "positive_results": positive_results,
+            "pick_count": pick_count,
+            "range_label": range_label,
+            "lang_label": lang_label,
+            "appid": appid,
         }))
     except Exception as e:  # noqa: BLE001
         msg_q.put(("error", f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}"))
@@ -555,6 +657,54 @@ def build_app() -> "tk.Tk":
     )
     export_btn.pack(side="left")
 
+    # ---------- 好评提取区（独立于差评流程） ----------
+    positive_card = tk.Frame(root, bg=card)
+    positive_card.pack(fill="x", padx=16, pady=(0, 8))
+
+    pos_fields = tk.Frame(positive_card, bg=card)
+    pos_fields.pack(fill="x", padx=16, pady=(10, 6))
+
+    tk.Label(
+        pos_fields, text="好评抽选回复：", bg=card, fg=fg, font=("Microsoft YaHei", 9),
+    ).pack(side="left")
+    tk.Label(
+        pos_fields, text="提取好评并抽选", bg=card, fg=sub, font=("Microsoft YaHei", 9),
+    ).pack(side="left")
+    pick_count_var = tk.StringVar(value="5")
+    tk.Spinbox(
+        pos_fields, from_=1, to=50, textvariable=pick_count_var,
+        font=("Consolas", 9), width=5,
+    ).pack(side="left", padx=(6, 2))
+    tk.Label(
+        pos_fields, text="条生成回复", bg=card, fg=sub, font=("Microsoft YaHei", 9),
+    ).pack(side="left")
+
+    positive_btn = tk.Button(
+        pos_fields, text="提取好评", bg="#2e7d32", fg="white",
+        font=("Microsoft YaHei", 10, "bold"), padx=16, pady=4,
+        relief="flat", cursor="hand2",
+    )
+    positive_btn.pack(side="right")
+
+    tk.Label(
+        pos_fields,
+        text="优先抽选「有具体内容且是实际好评」的评论（大模型筛选）",
+        bg=card, fg=sub, font=("Microsoft YaHei", 8),
+    ).pack(side="right", padx=12)
+
+    open_positive_btn = tk.Button(
+        pos_fields, text="打开好评报告", bg="#ffffff", fg=fg,
+        font=("Microsoft YaHei", 9), padx=12, pady=4, relief="flat", cursor="hand2",
+        state="disabled",
+    )
+    open_positive_btn.pack(side="right", padx=6)
+    export_positive_btn = tk.Button(
+        pos_fields, text="导出好评Excel", bg="#ffffff", fg=fg,
+        font=("Microsoft YaHei", 9), padx=12, pady=4, relief="flat", cursor="hand2",
+        state="disabled",
+    )
+    export_positive_btn.pack(side="right")
+
     # 状态标签
     status_var = tk.StringVar(value="就绪。请填写 AppID 后点击「开始抓取」。")
     tk.Label(root, textvariable=status_var, bg=bg, fg=sub, font=label_font, anchor="w").pack(
@@ -583,6 +733,10 @@ def build_app() -> "tk.Tk":
     # 结果缓存（供「打开报告」「导出 Excel」使用）
     result_path: list[str] = []
     result_data: list = []  # 保存 (title, range_label, results) 供导出
+
+    # 好评结果缓存
+    positive_path: list[str] = []
+    positive_data: dict = {}  # 保存好评结果供导出
 
     # 记录上次已加载语言列表的 AppID，用于去重
     _loaded_lang_appid: list[int] = [-1]
@@ -781,7 +935,257 @@ def build_app() -> "tk.Tk":
             status_var.set(f"⚠ 导出失败：{e}")
             _log(f"\n[出错] 导出 Excel 失败：{e}")
 
+    # ---------- 好评提取 & 回复生成 ----------
+
+    def _on_extract_positive() -> None:
+        """提取好评 → 大模型筛选 → 抽选 N 条生成回复。"""
+        raw = appid_var.get().strip()
+        if not raw.isdigit():
+            status_var.set("⚠ AppID 必须是数字，请检查输入。")
+            return
+        appid = int(raw)
+
+        # 抽选条数
+        try:
+            pick_count = int(pick_count_var.get().strip())
+            if pick_count <= 0:
+                raise ValueError
+        except ValueError:
+            status_var.set("⚠ 好评抽选条数必须是正整数。")
+            return
+
+        lang = _lang_display_to_code(lang_var.get())
+        lang_label = _lang_display_to_label(lang_var.get())
+
+        # 时间范围
+        if range_var.get() == "自定义日期":
+            import datetime as _dt
+            for _label_txt, _val in (("起", date_start_var.get()), ("止", date_end_var.get())):
+                _v = _val.strip()
+                if _v:
+                    try:
+                        _dt.datetime.strptime(_v, "%Y-%m-%d")
+                    except ValueError:
+                        status_var.set(f"⚠ 日期格式错误：{_label_txt}日期「{_v}」应为 YYYY-MM-DD。")
+                        return
+        date_start, date_end = _resolve_date_range(range_var.get(), date_start_var.get(), date_end_var.get())
+
+        range_choice = range_var.get()
+        if range_choice == "自定义日期":
+            ds = date_start_var.get().strip() or "不限"
+            de = date_end_var.get().strip() or "不限"
+            range_label = f"{ds}至{de}"
+        else:
+            range_label = range_choice
+
+        # 大模型配置（好评筛选和回复需要大模型）
+        llm_config = {
+            "enabled": True,
+            "api_key": llm_api_key_var.get().strip(),
+            "base_url": llm_base_url_var.get().strip(),
+            "model": llm_model_var.get().strip(),
+        }
+        if not llm_config["api_key"]:
+            status_var.set("⚠ 提取好评并生成回复需要大模型，请先在「大模型(可选)」填写 API Key。")
+            return
+        # 保存配置
+        save_llm_config(llm_config["api_key"], base_url=llm_config["base_url"], model=llm_config["model"])
+        steam_key = steam_api_key_var.get().strip()
+        if steam_key:
+            save_steam_api_key(steam_key)
+
+        # 询问案例库（复用好评回复的案例来源）
+        case_source = _ask_case_source()
+        if case_source == "cancel":
+            return
+
+        positive_path.clear()
+        positive_data.clear()
+        open_positive_btn.configure(state="disabled")
+        export_positive_btn.configure(state="disabled")
+        positive_btn.configure(state="disabled")
+        status_var.set("正在提取好评并生成回复，请稍候...")
+        progress.start(10)
+
+        msg_q: queue.Queue = queue.Queue()
+        t = threading.Thread(
+            target=_fetch_positive_task,
+            args=(appid, lang, date_start, date_end, pick_count, llm_config, range_label, lang_label, steam_key, case_source, msg_q),
+            daemon=True,
+        )
+        t.start()
+
+        def _poll_positive():
+            try:
+                while True:
+                    kind, payload = msg_q.get_nowait()
+                    if kind == "log":
+                        _log(payload)
+                    elif kind == "done_positive":
+                        progress.stop()
+                        positive_btn.configure(state="normal")
+                        title = payload.get("title", f"AppID {appid}")
+                        pos_results = payload.get("positive_results", [])
+                        positive_data.update({
+                            "title": title,
+                            "range_label": payload.get("range_label", ""),
+                            "lang_label": payload.get("lang_label", ""),
+                            "appid": payload.get("appid"),
+                            "positive_results": pos_results,
+                        })
+                        # 生成好评报告
+                        try:
+                            from steam_review_tool.reporter import write_positive_report
+                            p = write_positive_report(
+                                pos_results, appid, title,
+                                os.path.join(app_dir(), "reports"),
+                                range_label=payload.get("range_label", ""),
+                                lang_label=payload.get("lang_label", ""),
+                            )
+                            positive_path.append(os.path.abspath(p))
+                            open_positive_btn.configure(state="normal")
+                            export_positive_btn.configure(state="normal")
+                        except Exception as e:  # noqa: BLE001
+                            _log(f"\n[提示] 好评报告生成失败：{e}")
+                        _log("")
+                        _log("=" * 50)
+                        _log(f"✓ 好评提取完成！共抽选 {len(pos_results)} 条好评并生成回复")
+                        if pos_results:
+                            _log(f"  好评报告：{positive_path[0] if positive_path else '（生成失败）'}")
+                        status_var.set(f"好评提取完成，抽选 {len(pos_results)} 条。")
+                        return
+                    elif kind == "error":
+                        progress.stop()
+                        positive_btn.configure(state="normal")
+                        status_var.set("好评提取出错，详情见日志。")
+                        _log("\n[出错] 好评提取失败：\n" + payload)
+                        return
+            except queue.Empty:
+                pass
+            root.after(200, _poll_positive)
+
+        root.after(200, _poll_positive)
+
+    def _on_open_positive() -> None:
+        if positive_path:
+            webbrowser.open("file://" + positive_path[0])
+
+    def _on_export_positive() -> None:
+        if not positive_data or not positive_data.get("positive_results"):
+            status_var.set("⚠ 暂无好评结果，请先「提取好评」。")
+            return
+        from steam_review_tool.excel_exporter import export_positive_excel
+        try:
+            path = export_positive_excel(
+                positive_data["positive_results"], positive_data["title"],
+                positive_data.get("range_label", ""), positive_data.get("lang_label", ""),
+                output_dir=os.path.join(app_dir(), "reports"),
+            )
+            status_var.set(f"已导出好评 Excel：{path}")
+            _log(f"\n✓ 已导出好评 Excel：{path}")
+        except Exception as e:  # noqa: BLE001
+            status_var.set(f"⚠ 好评导出失败：{e}")
+            _log(f"\n[出错] 好评导出失败：{e}")
+
     # ---------- 生成推荐回复 & 编辑 ----------
+
+    def _ask_case_source():
+        """弹出对话框选择回复案例来源。
+
+        返回 ReplyCaseSource（导入的案例）或 None（使用默认库）；
+        用户取消时返回字符串 "cancel"。
+        """
+        import tkinter as tk
+        from tkinter import filedialog, messagebox
+
+        dlg = tk.Toplevel(root)
+        dlg.title("选择回复案例库")
+        dlg.geometry("440x220")
+        dlg.resizable(False, False)
+        dlg.configure(bg=card)
+        dlg.transient(root)
+        dlg.grab_set()
+
+        result_holder: list = []
+
+        tk.Label(
+            dlg, text="请选择好评回复使用的案例库：",
+            bg=card, fg=fg, font=label_font,
+        ).pack(anchor="w", padx=20, pady=(20, 12))
+
+        case_var = tk.StringVar(value="默认")
+        opt_frame = tk.Frame(dlg, bg=card)
+        opt_frame.pack(anchor="w", padx=20)
+        tk.Radiobutton(
+            opt_frame, text="使用内置默认案例库", variable=case_var, value="默认",
+            bg=card, fg=fg, font=label_font, activebackground=card, anchor="w",
+        ).pack(anchor="w")
+        tk.Radiobutton(
+            opt_frame, text="导入自定义回复案例文件", variable=case_var, value="导入",
+            bg=card, fg=fg, font=label_font, activebackground=card, anchor="w",
+        ).pack(anchor="w")
+
+        imported_file: list[str] = []
+
+        def _pick_file():
+            p = filedialog.askopenfilename(
+                title="选择回复案例文件",
+                filetypes=[
+                    ("所有支持格式", "*.xlsx *.xls *.csv *.md *.txt *.docx"),
+                    ("Excel", "*.xlsx *.xls"),
+                    ("CSV", "*.csv"),
+                    ("Markdown", "*.md"),
+                    ("文本", "*.txt"),
+                    ("Word", "*.docx"),
+                    ("所有文件", "*.*"),
+                ],
+            )
+            if p:
+                imported_file.clear()
+                imported_file.append(p)
+                import_btn.configure(text=os.path.basename(p))
+
+        import_btn = tk.Button(
+            opt_frame, text="选择文件…", bg="#e8f0ea", fg=fg, font=("Microsoft YaHei", 9),
+            relief="flat", cursor="hand2", command=_pick_file,
+        )
+        import_btn.pack(anchor="w", padx=(0, 0), pady=(4, 0))
+
+        def _confirm():
+            if case_var.get() == "导入":
+                if not imported_file:
+                    messagebox.showwarning("提示", "请先选择一个回复案例文件。", parent=dlg)
+                    return
+                cs = load_reply_cases(imported_file[0])
+                if cs.is_empty:
+                    messagebox.showerror(
+                        "解析失败",
+                        "无法从该文件解析出回复案例（可能是空文件或格式不支持）。\n请改用 xlsx/csv/md/txt/docx 格式。",
+                        parent=dlg,
+                    )
+                    return
+                result_holder.append(cs)
+            else:
+                result_holder.append(None)
+            dlg.destroy()
+
+        def _cancel():
+            result_holder.append("cancel")
+            dlg.destroy()
+
+        btn_frame = tk.Frame(dlg, bg=card)
+        btn_frame.pack(side="bottom", fill="x", padx=20, pady=16)
+        tk.Button(
+            btn_frame, text="取消", bg="#ffffff", fg=fg, font=label_font,
+            padx=16, pady=6, relief="flat", cursor="hand2", command=_cancel,
+        ).pack(side="right", padx=6)
+        tk.Button(
+            btn_frame, text="确定", bg=accent, fg="white", font=btn_font,
+            padx=20, pady=6, relief="flat", cursor="hand2", command=_confirm,
+        ).pack(side="right")
+
+        root.wait_window(dlg)
+        return result_holder[0] if result_holder else "cancel"
 
     def _refresh_report() -> None:
         """根据最新的 results 重新生成 HTML 报告并更新缓存。"""
@@ -1044,6 +1448,9 @@ def build_app() -> "tk.Tk":
     start_btn.configure(command=_on_start)
     open_btn.configure(command=_on_open)
     export_btn.configure(command=_on_export)
+    positive_btn.configure(command=_on_extract_positive)
+    open_positive_btn.configure(command=_on_open_positive)
+    export_positive_btn.configure(command=_on_export_positive)
 
     return root
 

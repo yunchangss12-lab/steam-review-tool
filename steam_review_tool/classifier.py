@@ -102,6 +102,15 @@ class ClassifiedReview:
     reply_suggestion: str = ""  # 推荐回复文案（大模型生成，未解决为空）
 
 
+@dataclass
+class PositiveReview:
+    """一条被筛选出的「有具体内容且实际好评」的好评及其回复。"""
+
+    review: ReviewItem
+    reason: str = ""  # 大模型筛选理由（为何是有内容的好评）
+    reply_suggestion: str = ""  # 为该好评生成的回复文案
+
+
 def _filter_patch_news(news_items: list[NewsItem]) -> list[NewsItem]:
     """预筛补丁：只保留标题含「更新/补丁/修复」等关键字的新闻。
 
@@ -341,3 +350,85 @@ def generate_replies(
             # 单条失败不影响整体，继续下一条
             continue
     return count
+
+
+def select_and_generate_positive(
+    positive_reviews: list[ReviewItem],
+    llm: Optional[LLMClassifier],
+    pick_count: int = 5,
+    cases_text: str = "",
+    system_prompt: str = "",
+) -> list[PositiveReview]:
+    """从好评中筛选「有具体内容且是实际好评」的评论，抽选 N 条并生成回复。
+
+    流程：
+      1. 大模型批量判断每条好评是否有具体内容 + 是否为实际好评；
+      2. 按原顺序（时间倒序）取前 pick_count 条「有内容的好评」；
+      3. 为抽中的好评逐条生成回复（以感谢为主，呼应具体内容）。
+
+    positive_reviews: 已抓取的好评 ReviewItem 列表。
+    pick_count:       抽选的好评条数。
+    cases_text / system_prompt: 与差评回复共用同一套案例库与提示词。
+
+    返回 list[PositiveReview]（已抽选并生成回复的好评）。
+    """
+    if llm is None or not llm.available:
+        return []
+
+    if not positive_reviews or pick_count <= 0:
+        return []
+
+    # 1) 构造 LLM 入参
+    review_dicts = []
+    for i, r in enumerate(positive_reviews):
+        review_dicts.append({
+            "id": i,
+            "text": r.review_text,
+            "date": r.created_dt.strftime("%Y-%m-%d"),
+        })
+
+    # 2) 批量判断是否「有内容且实际好评」
+    flags: dict[int, str] = {}  # id -> reason
+    batch_size = 20
+    for start in range(0, len(review_dicts), batch_size):
+        batch = review_dicts[start:start + batch_size]
+        try:
+            parsed = llm.select_positive_reviews(batch)
+        except Exception:
+            parsed = []
+        if not parsed:
+            continue
+        for res in parsed:
+            rid = res.get("id")
+            if rid is None:
+                continue
+            if bool(res.get("is_meaningful", False)):
+                flags[int(rid)] = str(res.get("reason", ""))
+
+    # 3) 按原顺序抽选前 pick_count 条
+    picked: list[tuple[int, str]] = []
+    for i, r in enumerate(positive_reviews):
+        if i in flags and len(picked) < pick_count:
+            picked.append((i, flags[i]))
+        if len(picked) >= pick_count:
+            break
+
+    # 4) 为抽中的好评生成回复
+    out: list[PositiveReview] = []
+    for idx, reason in picked:
+        r = positive_reviews[idx]
+        pr = PositiveReview(review=r, reason=reason)
+        try:
+            reply = llm.generate_reply(
+                r.review_text,
+                "好评",
+                reason,
+                cases_text=cases_text,
+                system_prompt=system_prompt,
+            )
+            if reply:
+                pr.reply_suggestion = reply
+        except Exception:
+            pass
+        out.append(pr)
+    return out

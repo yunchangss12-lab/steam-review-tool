@@ -10,7 +10,7 @@ import html
 import os
 from typing import Optional
 
-from .classifier import ClassifiedReview, ReviewItem, summarize
+from .classifier import ClassifiedReview, PositiveReview, ReviewItem, summarize
 
 
 def _fmt_time(ts: int) -> str:
@@ -205,6 +205,104 @@ def _safe_filename(s: str, maxlen: int = 40) -> str:
     # 去掉多余空格
     s = " ".join(s.split())
     return s[:maxlen]
+
+
+def build_positive_html(
+    positive_results: list[PositiveReview],
+    appid: int,
+    title: str,
+) -> str:
+    """生成「好评回复」独立 HTML 报告。"""
+    esc = html.escape
+    css = """
+    :root{--green:#2e7d32;--bg:#f7f7f8;--card:#fff;--line:#e5e5e5}
+    *{box-sizing:border-box}
+    body{margin:0;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:#222}
+    .wrap{max-width:900px;margin:0 auto;padding:24px 20px 60px}
+    h1{font-size:22px;margin:0 0 6px}
+    .meta{color:#777;font-size:13px;margin-bottom:16px}
+    .stats{display:flex;gap:12px;margin-bottom:20px;flex-wrap:wrap}
+    .stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 20px;min-width:140px}
+    .stat b{display:block;font-size:26px;color:var(--green)}
+    .stat span{font-size:13px;color:#777}
+    .item{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+    .item .head{display:flex;justify-content:space-between;gap:10px;font-size:13px;color:#777;margin-bottom:6px;flex-wrap:wrap}
+    .item .txt{font-size:14px;line-height:1.6;white-space:pre-wrap}
+    .item .reason{margin-top:8px;font-size:12px;color:#555;background:#f2f7f3;border-left:3px solid var(--green);padding:6px 10px;border-radius:4px}
+    .item .reply{margin-top:10px;font-size:13px;color:#1a1a1a;background:#fff8e1;border:1px solid #ffe0a3;border-left:3px solid #f5a623;padding:8px 12px;border-radius:6px;line-height:1.6}
+    .item .reply .rhead{font-weight:700;color:#b26a00;display:block;margin-bottom:3px;font-size:12px}
+    .tag{display:inline-block;padding:2px 8px;border-radius:4px;font-size:12px;color:#fff;background:var(--green)}
+    .link{font-size:12px;color:#1976d2;text-decoration:none}
+    .empty{color:#999;font-size:14px}
+    """
+    rows = []
+    for pr in positive_results:
+        rev = pr.review
+        txt = esc(rev.review_text.strip())
+        url = _review_url(appid, rev.author)
+        reason_block = ""
+        if pr.reason:
+            reason_block = f"<div class='reason'>筛选理由：{esc(pr.reason.strip())}</div>"
+        reply_block = ""
+        if pr.reply_suggestion:
+            reply_block = (
+                f"<div class='reply'>"
+                f"<span class='rhead'>💬 推荐回复文案</span>"
+                f"{esc(pr.reply_suggestion)}"
+                f"</div>"
+            )
+        rows.append(
+            f"""
+        <div class="item">
+          <div class="head">
+            <span>{esc(_fmt_time(rev.created_at))} · 玩家 {esc(rev.display_name)}</span>
+            <span class="tag">好评</span>
+          </div>
+          <div class="txt">{txt}</div>
+          {reason_block}
+          {reply_block}
+          <div><a class='link' href='{url}' target='_blank' rel='noopener'>前往该条评测回复 ↗</a></div>
+        </div>"""
+        )
+
+    list_html = "".join(rows) if rows else "<div class='empty'>（未抽选到有具体内容的好评）</div>"
+
+    body = f"""
+    <div class="wrap">
+      <h1>Steam 好评回复报告 — {esc(title)}</h1>
+      <div class="meta">AppID：{appid} · 生成时间：{dt.datetime.now().strftime('%Y-%m-%d %H:%M')}</div>
+      <div class="stats">
+        <div class="stat"><b>{len(positive_results)}</b><span>抽选好评数</span></div>
+      </div>
+      <div id="list">{list_html}</div>
+    </div>
+    """
+    return f"<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{esc(title)} - 好评回复</title><style>{css}</style></head><body>{body}</body></html>"
+
+
+def write_positive_report(
+    positive_results: list[PositiveReview],
+    appid: int,
+    title: str,
+    output_dir: str = "reports",
+    range_label: str = "",
+    lang_label: str = "",
+) -> str:
+    """生成好评回复的独立 HTML 报告文件，返回文件路径。"""
+    os.makedirs(output_dir, exist_ok=True)
+    ts = dt.datetime.now().strftime("%Y%m%d")
+    parts = [_safe_filename(title), "好评回复"]
+    if lang_label:
+        parts.append(_safe_filename(lang_label))
+    if range_label:
+        parts.append(_safe_filename(range_label))
+    parts.append(ts)
+    parts.append(str(len(positive_results)))
+    name = "_".join(p for p in parts if p)
+    path = os.path.join(output_dir, f"{name}.html")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(build_positive_html(positive_results, appid, title))
+    return path
 
 
 def write_report(

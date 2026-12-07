@@ -10,7 +10,7 @@
 import datetime as dt
 import os
 
-from .classifier import ClassifiedReview
+from .classifier import ClassifiedReview, PositiveReview
 
 
 def _fmt_time(ts: int) -> str:
@@ -130,6 +130,70 @@ def export_excel(
         parts.append(_safe_filename(range_label))
     parts.append(ts)
     parts.append(str(len(results)))
+    name = "_".join(p for p in parts if p)
+
+    path = os.path.join(output_dir, f"{name}.xlsx")
+    wb.save(path)
+    return path
+
+
+def export_positive_excel(
+    positive_results: list[PositiveReview],
+    title: str,
+    range_label: str = "",
+    lang_label: str = "",
+    output_dir: str = "reports",
+) -> str:
+    """把抽选的好评及其回复导出为 Excel（单 sheet），返回导出文件路径。"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "好评回复"
+
+    header_fill = PatternFill(start_color="2e7d32", end_color="2e7d32", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    wrap = Alignment(vertical="top", wrap_text=True)
+
+    pos_headers = ["序号", "好评日期", "玩家", "好评内容", "筛选理由", "推荐回复文案", "评测链接"]
+    for col, h in enumerate(pos_headers, 1):
+        cell = ws.cell(row=1, column=col, value=h)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for i, pr in enumerate(positive_results, 1):
+        rev = pr.review
+        row_vals = [
+            i,
+            _fmt_time(rev.created_at),
+            rev.display_name,
+            rev.review_text.strip(),
+            pr.reason,
+            pr.reply_suggestion,
+            _review_url(rev.appid, rev.author),
+        ]
+        for col, val in enumerate(row_vals, 1):
+            cell = ws.cell(row=i + 1, column=col, value=val)
+            cell.alignment = wrap
+
+    col_widths = [6, 12, 14, 60, 30, 50, 40]
+    for idx, w in enumerate(col_widths, 1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+    ws.freeze_panes = "A2"
+
+    ts = dt.datetime.now().strftime("%Y%m%d")
+    parts = [_safe_filename(title), "好评回复"]
+    if lang_label:
+        parts.append(_safe_filename(lang_label))
+    if range_label:
+        parts.append(_safe_filename(range_label))
+    parts.append(ts)
+    parts.append(str(len(positive_results)))
     name = "_".join(p for p in parts if p)
 
     path = os.path.join(output_dir, f"{name}.xlsx")
