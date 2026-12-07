@@ -636,6 +636,62 @@ def build_app() -> "tk.Tk":
     )
     loc_check.pack(fill="x", padx=16, pady=10)
 
+    # ---------- 好评提取区（独立于差评流程，紧邻主操作，避免被挤到窗口底部） ----------
+    positive_card = tk.Frame(root, bg=card)
+    positive_card.pack(fill="x", padx=16, pady=(0, 8))
+
+    # 标题行
+    pos_title = tk.Frame(positive_card, bg=card)
+    pos_title.pack(fill="x", padx=16, pady=(10, 2))
+    tk.Label(
+        pos_title, text="✨ 好评抽选回复（可选）", bg=card, fg=fg,
+        font=("Microsoft YaHei", 10, "bold"),
+    ).pack(side="left")
+
+    # 控件行：抽选条数 + 提取按钮
+    pos_fields = tk.Frame(positive_card, bg=card)
+    pos_fields.pack(fill="x", padx=16, pady=(2, 6))
+
+    tk.Label(
+        pos_fields, text="抽选", bg=card, fg=fg, font=("Microsoft YaHei", 9),
+    ).pack(side="left")
+    pick_count_var = tk.StringVar(value="5")
+    tk.Spinbox(
+        pos_fields, from_=1, to=50, textvariable=pick_count_var,
+        font=("Consolas", 10), width=4,
+    ).pack(side="left", padx=(4, 2))
+    tk.Label(
+        pos_fields, text="条好评生成回复", bg=card, fg=fg, font=("Microsoft YaHei", 9),
+    ).pack(side="left")
+
+    positive_btn = tk.Button(
+        pos_fields, text="提取好评", bg="#2e7d32", fg="white",
+        font=("Microsoft YaHei", 10, "bold"), padx=16, pady=4,
+        relief="flat", cursor="hand2",
+    )
+    positive_btn.pack(side="left", padx=12)
+
+    # 打开/导出好评按钮（完成后可用）
+    open_positive_btn = tk.Button(
+        pos_fields, text="打开好评报告", bg="#ffffff", fg=fg,
+        font=("Microsoft YaHei", 9), padx=12, pady=4, relief="flat", cursor="hand2",
+        state="disabled",
+    )
+    open_positive_btn.pack(side="left", padx=6)
+    export_positive_btn = tk.Button(
+        pos_fields, text="导出好评Excel", bg="#ffffff", fg=fg,
+        font=("Microsoft YaHei", 9), padx=12, pady=4, relief="flat", cursor="hand2",
+        state="disabled",
+    )
+    export_positive_btn.pack(side="left")
+
+    # 说明文字
+    tk.Label(
+        pos_fields,
+        text="优先抽选「有具体内容且是实际好评」的评论（大模型筛选）",
+        bg=card, fg=sub, font=("Microsoft YaHei", 8),
+    ).pack(side="left", padx=12)
+
     # 按钮区
     btn_row = tk.Frame(root, bg=bg)
     btn_row.pack(fill="x", padx=16, pady=(0, 8))
@@ -656,54 +712,6 @@ def build_app() -> "tk.Tk":
         state="disabled",
     )
     export_btn.pack(side="left")
-
-    # ---------- 好评提取区（独立于差评流程） ----------
-    positive_card = tk.Frame(root, bg=card)
-    positive_card.pack(fill="x", padx=16, pady=(0, 8))
-
-    pos_fields = tk.Frame(positive_card, bg=card)
-    pos_fields.pack(fill="x", padx=16, pady=(10, 6))
-
-    tk.Label(
-        pos_fields, text="好评抽选回复：", bg=card, fg=fg, font=("Microsoft YaHei", 9),
-    ).pack(side="left")
-    tk.Label(
-        pos_fields, text="提取好评并抽选", bg=card, fg=sub, font=("Microsoft YaHei", 9),
-    ).pack(side="left")
-    pick_count_var = tk.StringVar(value="5")
-    tk.Spinbox(
-        pos_fields, from_=1, to=50, textvariable=pick_count_var,
-        font=("Consolas", 9), width=5,
-    ).pack(side="left", padx=(6, 2))
-    tk.Label(
-        pos_fields, text="条生成回复", bg=card, fg=sub, font=("Microsoft YaHei", 9),
-    ).pack(side="left")
-
-    positive_btn = tk.Button(
-        pos_fields, text="提取好评", bg="#2e7d32", fg="white",
-        font=("Microsoft YaHei", 10, "bold"), padx=16, pady=4,
-        relief="flat", cursor="hand2",
-    )
-    positive_btn.pack(side="right")
-
-    tk.Label(
-        pos_fields,
-        text="优先抽选「有具体内容且是实际好评」的评论（大模型筛选）",
-        bg=card, fg=sub, font=("Microsoft YaHei", 8),
-    ).pack(side="right", padx=12)
-
-    open_positive_btn = tk.Button(
-        pos_fields, text="打开好评报告", bg="#ffffff", fg=fg,
-        font=("Microsoft YaHei", 9), padx=12, pady=4, relief="flat", cursor="hand2",
-        state="disabled",
-    )
-    open_positive_btn.pack(side="right", padx=6)
-    export_positive_btn = tk.Button(
-        pos_fields, text="导出好评Excel", bg="#ffffff", fg=fg,
-        font=("Microsoft YaHei", 9), padx=12, pady=4, relief="flat", cursor="hand2",
-        state="disabled",
-    )
-    export_positive_btn.pack(side="right")
 
     # 状态标签
     status_var = tk.StringVar(value="就绪。请填写 AppID 后点击「开始抓取」。")

@@ -192,6 +192,7 @@ class SteamClient:
                 except (
                     requests.exceptions.Timeout,
                     requests.exceptions.ConnectionError,
+                    requests.exceptions.HTTPError,
                     requests.exceptions.InvalidSchema,
                 ) as e:
                     last_exc = e
